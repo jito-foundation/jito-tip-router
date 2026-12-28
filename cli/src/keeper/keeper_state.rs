@@ -1,7 +1,7 @@
 use crate::{
     getters::{
         get_account, get_all_operators_in_ncn, get_all_vaults_in_ncn, get_is_epoch_completed,
-        get_tip_router_config, get_total_rewards_to_be_distributed,
+        get_tip_router_account, get_tip_router_config, get_total_rewards_to_be_distributed,
     },
     handler::CliHandler,
 };
@@ -146,7 +146,7 @@ impl KeeperState {
             self.is_epoch_completed = false;
         }
 
-        let raw_account = get_account(handler, &self.epoch_state_address).await?;
+        let raw_account = get_tip_router_account(handler, &self.epoch_state_address).await?;
 
         let Some(raw_account) = raw_account else {
             self.epoch_state = None;
@@ -169,7 +169,7 @@ impl KeeperState {
     }
 
     pub async fn tip_router_config(&self, handler: &CliHandler) -> Result<Option<TipRouterConfig>> {
-        let raw_account = get_account(handler, &self.tip_router_config_address).await?;
+        let raw_account = get_tip_router_account(handler, &self.tip_router_config_address).await?;
 
         if raw_account.is_none() {
             Ok(None)
@@ -182,7 +182,7 @@ impl KeeperState {
     }
 
     pub async fn vault_registry(&self, handler: &CliHandler) -> Result<Option<VaultRegistry>> {
-        let raw_account = get_account(handler, &self.vault_registry_address).await?;
+        let raw_account = get_tip_router_account(handler, &self.vault_registry_address).await?;
 
         if raw_account.is_none() {
             Ok(None)
@@ -195,7 +195,7 @@ impl KeeperState {
     }
 
     pub async fn weight_table(&self, handler: &CliHandler) -> Result<Option<WeightTable>> {
-        let raw_account = get_account(handler, &self.weight_table_address).await?;
+        let raw_account = get_tip_router_account(handler, &self.weight_table_address).await?;
 
         if raw_account.is_none() {
             Ok(None)
@@ -208,7 +208,7 @@ impl KeeperState {
     }
 
     pub async fn epoch_snapshot(&self, handler: &CliHandler) -> Result<Option<EpochSnapshot>> {
-        let raw_account = get_account(handler, &self.epoch_snapshot_address).await?;
+        let raw_account = get_tip_router_account(handler, &self.epoch_snapshot_address).await?;
 
         if raw_account.is_none() {
             Ok(None)
@@ -227,7 +227,8 @@ impl KeeperState {
         operator_index: usize,
     ) -> Result<Option<OperatorSnapshot>> {
         let raw_account =
-            get_account(handler, &self.operator_snapshots_address[operator_index]).await?;
+            get_tip_router_account(handler, &self.operator_snapshots_address[operator_index])
+                .await?;
 
         if raw_account.is_none() {
             Ok(None)
@@ -240,7 +241,7 @@ impl KeeperState {
     }
 
     pub async fn ballot_box(&self, handler: &CliHandler) -> Result<Option<Box<BallotBox>>> {
-        let raw_account = get_account(handler, &self.ballot_box_address).await?;
+        let raw_account = get_tip_router_account(handler, &self.ballot_box_address).await?;
 
         if raw_account.is_none() {
             Ok(None)
@@ -258,7 +259,7 @@ impl KeeperState {
         &self,
         handler: &CliHandler,
     ) -> Result<Option<BaseRewardRouter>> {
-        let raw_account = get_account(handler, &self.base_reward_router_address).await?;
+        let raw_account = get_tip_router_account(handler, &self.base_reward_router_address).await?;
 
         if raw_account.is_none() {
             Ok(None)
@@ -282,7 +283,7 @@ impl KeeperState {
         operator_index: usize,
         ncn_fee_group: NcnFeeGroup,
     ) -> Result<Option<NcnRewardRouter>> {
-        let raw_account = get_account(
+        let raw_account = get_tip_router_account(
             handler,
             &self.ncn_reward_routers_address[operator_index][ncn_fee_group.group_index()?],
         )

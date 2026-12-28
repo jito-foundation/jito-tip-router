@@ -7,8 +7,8 @@ use crate::{
         get_base_reward_router, get_current_slot, get_epoch_snapshot, get_ncn,
         get_ncn_reward_receiver_rewards, get_ncn_reward_router, get_operator,
         get_operator_snapshot, get_stake_pool_accounts, get_tip_distribution_accounts_to_migrate,
-        get_tip_router_config, get_vault, get_vault_config, get_vault_registry,
-        get_vault_update_state_tracker, get_weight_table,
+        get_tip_router_account, get_tip_router_config, get_vault, get_vault_config,
+        get_vault_registry, get_vault_update_state_tracker, get_weight_table,
     },
     handler::CliHandler,
     log::print_base58_tx,
@@ -768,7 +768,7 @@ pub async fn create_vault_registry(handler: &CliHandler) -> Result<()> {
     let (account_payer, _, _) =
         AccountPayer::find_program_address(&handler.tip_router_program_id, &ncn);
 
-    let vault_registry_account = get_account(handler, &vault_registry).await?;
+    let vault_registry_account = get_tip_router_account(handler, &vault_registry).await?;
 
     // Skip if vault registry already exists
     if vault_registry_account.is_none() {
@@ -872,7 +872,7 @@ pub async fn create_epoch_state(handler: &CliHandler, epoch: u64) -> Result<()> 
     let (epoch_marker, _, _) =
         EpochMarker::find_program_address(&jito_tip_router_program::id(), &ncn, epoch);
 
-    let epoch_state_account = get_account(handler, &epoch_state).await?;
+    let epoch_state_account = get_tip_router_account(handler, &epoch_state).await?;
 
     // Skip if ballot box already exists
     if epoch_state_account.is_none() {
@@ -954,7 +954,7 @@ pub async fn create_weight_table(handler: &CliHandler, epoch: u64) -> Result<()>
     let (epoch_marker, _, _) =
         EpochMarker::find_program_address(&jito_tip_router_program::id(), &ncn, epoch);
 
-    let weight_table_account = get_account(handler, &weight_table).await?;
+    let weight_table_account = get_tip_router_account(handler, &weight_table).await?;
 
     // Skip if weight table already exists
     if weight_table_account.is_none() {
@@ -1274,7 +1274,7 @@ pub async fn create_operator_snapshot(
     let (epoch_marker, _, _) =
         EpochMarker::find_program_address(&jito_tip_router_program::id(), &ncn, epoch);
 
-    let operator_snapshot_account = get_account(handler, &operator_snapshot).await?;
+    let operator_snapshot_account = get_tip_router_account(handler, &operator_snapshot).await?;
 
     // Skip if operator snapshot already exists
     if operator_snapshot_account.is_none() {
@@ -1443,7 +1443,7 @@ pub async fn create_ballot_box(handler: &CliHandler, epoch: u64) -> Result<()> {
     let (epoch_marker, _, _) =
         EpochMarker::find_program_address(&jito_tip_router_program::id(), &ncn, epoch);
 
-    let ballot_box_account = get_account(handler, &ballot_box).await?;
+    let ballot_box_account = get_tip_router_account(handler, &ballot_box).await?;
 
     // Skip if ballot box already exists
     if ballot_box_account.is_none() {
@@ -1586,7 +1586,7 @@ pub async fn create_base_reward_router(handler: &CliHandler, epoch: u64) -> Resu
     let (epoch_marker, _, _) =
         EpochMarker::find_program_address(&jito_tip_router_program::id(), &ncn, epoch);
 
-    let base_reward_router_account = get_account(handler, &base_reward_router).await?;
+    let base_reward_router_account = get_tip_router_account(handler, &base_reward_router).await?;
 
     // Skip if base reward router already exists
     if base_reward_router_account.is_none() {
@@ -2398,10 +2398,10 @@ pub const CREATE_TIMEOUT_MS: u64 = 2000;
 pub const CREATE_GET_RETRIES: u64 = 3;
 pub async fn check_created(handler: &CliHandler, address: &Pubkey) -> Result<()> {
     let mut retries = 0;
-    let mut account = get_account(handler, address).await?;
+    let mut account = get_tip_router_account(handler, address).await?;
     while account.is_none() && retries < CREATE_GET_RETRIES {
         sleep(Duration::from_millis(CREATE_TIMEOUT_MS * (retries + 1))).await;
-        account = get_account(handler, address).await?;
+        account = get_tip_router_account(handler, address).await?;
         retries += 1;
     }
 
@@ -2700,7 +2700,10 @@ pub async fn get_or_create_ncn_reward_router(
     );
 
     // If operator snapshot does not exist, we cannot create the ncn reward router
-    if get_account(handler, &operator_snapshot).await?.is_none() {
+    if get_tip_router_account(handler, &operator_snapshot)
+        .await?
+        .is_none()
+    {
         return Err(anyhow!("Invalid Route"));
     }
 

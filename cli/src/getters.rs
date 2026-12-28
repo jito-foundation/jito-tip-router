@@ -60,6 +60,23 @@ pub async fn get_account(handler: &CliHandler, account: &Pubkey) -> Result<Optio
     Ok(account.value)
 }
 
+/// Anyone can send lamports to a PDA before it is created, leaving a system-owned account with no
+/// data. Such an account exists but has not been initialized by the program.
+fn is_initialized_account(account: &Account, program_id: &Pubkey) -> bool {
+    account.owner == *program_id && !account.data.is_empty()
+}
+
+/// Fetches an account owned by the tip router program, returning `None` if it does not exist or
+/// has not been initialized. Not suitable for system-owned PDAs (reward receivers, account payer).
+pub async fn get_tip_router_account(
+    handler: &CliHandler,
+    address: &Pubkey,
+) -> Result<Option<Account>> {
+    let account = get_account(handler, address).await?;
+
+    Ok(account.filter(|account| is_initialized_account(account, &handler.tip_router_program_id)))
+}
+
 pub async fn get_current_epoch(handler: &CliHandler) -> Result<u64> {
     let client = handler.rpc_client();
     let epoch = client.get_epoch_info().await?.epoch;
@@ -114,7 +131,7 @@ pub async fn get_tip_router_config(handler: &CliHandler) -> Result<TipRouterConf
     let (address, _, _) =
         TipRouterConfig::find_program_address(&handler.tip_router_program_id, handler.ncn()?);
 
-    let account = get_account(handler, &address).await?;
+    let account = get_tip_router_account(handler, &address).await?;
 
     if account.is_none() {
         return Err(anyhow::anyhow!("Account not found"));
@@ -129,7 +146,7 @@ pub async fn get_vault_registry(handler: &CliHandler) -> Result<VaultRegistry> {
     let (address, _, _) =
         VaultRegistry::find_program_address(&handler.tip_router_program_id, handler.ncn()?);
 
-    let account = get_account(handler, &address).await?;
+    let account = get_tip_router_account(handler, &address).await?;
 
     if account.is_none() {
         return Err(anyhow::anyhow!("VR Account not found"));
@@ -144,7 +161,7 @@ pub async fn get_epoch_state(handler: &CliHandler, epoch: u64) -> Result<EpochSt
     let (address, _, _) =
         EpochState::find_program_address(&handler.tip_router_program_id, handler.ncn()?, epoch);
 
-    let account = get_account(handler, &address).await?;
+    let account = get_tip_router_account(handler, &address).await?;
 
     if account.is_none() {
         return Err(anyhow::anyhow!("Account not found"));
@@ -159,7 +176,7 @@ pub async fn get_weight_table(handler: &CliHandler, epoch: u64) -> Result<Weight
     let (address, _, _) =
         WeightTable::find_program_address(&handler.tip_router_program_id, handler.ncn()?, epoch);
 
-    let account = get_account(handler, &address).await?;
+    let account = get_tip_router_account(handler, &address).await?;
 
     if account.is_none() {
         return Err(anyhow::anyhow!("Account not found"));
@@ -174,7 +191,7 @@ pub async fn get_epoch_snapshot(handler: &CliHandler, epoch: u64) -> Result<Epoc
     let (address, _, _) =
         EpochSnapshot::find_program_address(&handler.tip_router_program_id, handler.ncn()?, epoch);
 
-    let account = get_account(handler, &address).await?;
+    let account = get_tip_router_account(handler, &address).await?;
 
     if account.is_none() {
         return Err(anyhow::anyhow!("Account not found"));
@@ -197,7 +214,7 @@ pub async fn get_operator_snapshot(
         epoch,
     );
 
-    let account = get_account(handler, &address).await?;
+    let account = get_tip_router_account(handler, &address).await?;
 
     if account.is_none() {
         return Err(anyhow::anyhow!("Account not found"));
@@ -212,7 +229,7 @@ pub async fn get_ballot_box(handler: &CliHandler, epoch: u64) -> Result<BallotBo
     let (address, _, _) =
         BallotBox::find_program_address(&handler.tip_router_program_id, handler.ncn()?, epoch);
 
-    let account = get_account(handler, &address).await?;
+    let account = get_tip_router_account(handler, &address).await?;
 
     if account.is_none() {
         return Err(anyhow::anyhow!("Account not found"));
@@ -230,7 +247,7 @@ pub async fn get_base_reward_router(handler: &CliHandler, epoch: u64) -> Result<
         epoch,
     );
 
-    let account = get_account(handler, &address).await?;
+    let account = get_tip_router_account(handler, &address).await?;
 
     if account.is_none() {
         return Err(anyhow::anyhow!("Account not found"));
@@ -275,7 +292,7 @@ pub async fn get_ncn_reward_router(
         epoch,
     );
 
-    let account = get_account(handler, &address).await?;
+    let account = get_tip_router_account(handler, &address).await?;
 
     if account.is_none() {
         return Err(anyhow::anyhow!("Account not found"));
@@ -419,7 +436,7 @@ pub async fn get_epoch_marker(handler: &CliHandler, epoch: u64) -> Result<EpochM
     let (address, _, _) =
         EpochMarker::find_program_address(&handler.tip_router_program_id, handler.ncn()?, epoch);
 
-    let account = get_account(handler, &address).await?;
+    let account = get_tip_router_account(handler, &address).await?;
 
     if account.is_none() {
         return Err(anyhow::anyhow!("Account not found"));
@@ -434,7 +451,7 @@ pub async fn get_is_epoch_completed(handler: &CliHandler, epoch: u64) -> Result<
     let (address, _, _) =
         EpochMarker::find_program_address(&handler.tip_router_program_id, handler.ncn()?, epoch);
 
-    let account = get_account(handler, &address).await?;
+    let account = get_tip_router_account(handler, &address).await?;
 
     Ok(account.is_some())
 }
@@ -1369,4 +1386,27 @@ pub async fn get_tip_distribution_accounts_to_migrate(
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_initialized_account() {
+        let program_id = Pubkey::new_unique();
+        let system_program_id = Pubkey::default();
+
+        let prefunded = Account::new(1_000_000, 0, &system_program_id);
+        assert!(!is_initialized_account(&prefunded, &program_id));
+
+        let empty = Account::new(1_000_000, 0, &program_id);
+        assert!(!is_initialized_account(&empty, &program_id));
+
+        let wrong_owner = Account::new(1_000_000, EpochMarker::SIZE, &system_program_id);
+        assert!(!is_initialized_account(&wrong_owner, &program_id));
+
+        let initialized = Account::new(1_000_000, EpochMarker::SIZE, &program_id);
+        assert!(is_initialized_account(&initialized, &program_id));
+    }
 }
