@@ -1,8 +1,10 @@
 use itertools::Itertools;
-use jito_priority_fee_distribution_sdk::PriorityFeeDistributionAccount;
+use jito_priority_fee_distribution_sdk::{
+    ClaimStatus as PriorityFeeDistributionClaimStatus, PriorityFeeDistributionAccount,
+};
 use jito_tip_distribution_sdk::{
-    derive_claim_status_account_address, ClaimStatus, TipDistributionAccount, CLAIM_STATUS_SIZE,
-    CONFIG_SEED,
+    derive_claim_status_account_address, ClaimStatus as TipDistributionClaimStatus,
+    TipDistributionAccount, CLAIM_STATUS_SIZE, CONFIG_SEED,
 };
 use jito_tip_router_client::instructions::ClaimWithPayerBuilder;
 use jito_tip_router_core::{
@@ -73,6 +75,9 @@ pub enum ClaimMevError {
 
     #[error("Failed to check or update completed epochs: {0}")]
     CompletedEpochsError(String),
+
+    #[error("Unknown distribution program {0}")]
+    UnknownDistributionProgram(Pubkey),
 
     #[error("UncaughtError {e:?}")]
     UncaughtError { e: String },
@@ -542,19 +547,26 @@ pub async fn get_claim_transactions_for_valid_unclaimed(
                 return None;
             }
 
-            Some(vec![&tree.tree_nodes[1]])
+            Some((tree.distribution_program, &tree.tree_nodes[1]))
         })
-        .flatten()
         .collect_vec();
 
-    let remaining_validator_claims =
-        get_unprocessed_claims_for_validators(rpc_client, &validator_tree_nodes).await?;
+    let remaining_validator_claims = get_unprocessed_claims_for_validators(
+        rpc_client,
+        &validator_tree_nodes,
+        &tip_distribution_program_id,
+        &priority_fee_distribution_program_id,
+    )
+    .await?;
 
     let validators_processed = remaining_validator_claims.is_empty();
     let tree_nodes = if validators_processed {
         all_tree_nodes.to_owned()
     } else {
-        validator_tree_nodes.to_owned()
+        validator_tree_nodes
+            .iter()
+            .map(|(_, tree_node)| *tree_node)
+            .collect_vec()
     };
 
     info!(
@@ -632,18 +644,64 @@ pub async fn get_claim_transactions_for_valid_unclaimed(
         ncn,
         min_claim_amount,
         cluster,
-    );
+    )?;
 
     Ok((transactions, validators_processed))
 }
 
+/// Anyone can send lamports to a claim status PDA before it is created, leaving a system-owned
+/// account with no data. Such an account exists but does not mean the claim was made.
+fn is_initialized_claim_status(account: &Account, distribution_program: &Pubkey) -> bool {
+    account.owner == *distribution_program && !account.data.is_empty()
+}
+
+/// Returns true if the claim status was initialized but its funds were not claimed. Accounts that
+/// are not initialized are treated the same as missing ones.
+fn is_unprocessed_claim_status(
+    account: &Account,
+    distribution_program: &Pubkey,
+    tip_distribution_program_id: &Pubkey,
+    priority_fee_distribution_program_id: &Pubkey,
+) -> Result<bool, ClaimMevError> {
+    if !is_initialized_claim_status(account, distribution_program) {
+        return Ok(false);
+    }
+
+    if distribution_program == tip_distribution_program_id {
+        let claim_status = TipDistributionClaimStatus::deserialize(&account.data)
+            .map_err(|e| ClaimMevError::AnchorError(format!("tip claim status: {e}")))?;
+        Ok(!claim_status.is_claimed)
+    } else if distribution_program == priority_fee_distribution_program_id {
+        PriorityFeeDistributionClaimStatus::deserialize(&account.data)
+            .map_err(|e| ClaimMevError::AnchorError(format!("priority fee claim status: {e}")))?;
+        Ok(false)
+    } else {
+        Err(ClaimMevError::UnknownDistributionProgram(
+            *distribution_program,
+        ))
+    }
+}
+
+/// `tree_nodes` pairs each node with the distribution program of the tree it belongs to
 pub async fn get_unprocessed_claims_for_validators(
     rpc_client: &RpcClient,
-    tree_nodes: &[&TreeNode],
+    tree_nodes: &[(Pubkey, &TreeNode)],
+    tip_distribution_program_id: &Pubkey,
+    priority_fee_distribution_program_id: &Pubkey,
 ) -> Result<Vec<Account>, ClaimMevError> {
+    for (distribution_program, _) in tree_nodes {
+        if distribution_program != tip_distribution_program_id
+            && distribution_program != priority_fee_distribution_program_id
+        {
+            return Err(ClaimMevError::UnknownDistributionProgram(
+                *distribution_program,
+            ));
+        }
+    }
+
     let claim_status_pubkeys = tree_nodes
         .iter()
-        .map(|tree_node| tree_node.claim_status_pubkey)
+        .map(|(_, tree_node)| tree_node.claim_status_pubkey)
         .collect_vec();
 
     let claim_statuses: HashMap<Pubkey, Account> =
@@ -653,17 +711,20 @@ pub async fn get_unprocessed_claims_for_validators(
             .filter_map(|(pubkey, a)| Some((pubkey, a?)))
             .collect();
 
-    let deserialized_claim_statuses = claim_statuses.values().map(|a| {
-        (
-            ClaimStatus::deserialize(&a.data).expect("claim status account should deserialize"),
-            a,
-        )
-    });
-
-    let unprocessed_claim_statuses = deserialized_claim_statuses
-        .filter(|(c, _)| !c.is_claimed)
-        .map(|(_, a)| a.clone())
-        .collect();
+    let mut unprocessed_claim_statuses = Vec::new();
+    for (distribution_program, tree_node) in tree_nodes {
+        let Some(account) = claim_statuses.get(&tree_node.claim_status_pubkey) else {
+            continue;
+        };
+        if is_unprocessed_claim_status(
+            account,
+            distribution_program,
+            tip_distribution_program_id,
+            priority_fee_distribution_program_id,
+        )? {
+            unprocessed_claim_statuses.push(account.clone());
+        }
+    }
 
     Ok(unprocessed_claim_statuses)
 }
@@ -691,7 +752,7 @@ fn build_mev_claim_transactions(
     ncn_address: Pubkey,
     min_claim_amount: u64,
     cluster: &str,
-) -> Vec<Transaction> {
+) -> Result<Vec<Transaction>, ClaimMevError> {
     let epoch = merkle_trees.epoch;
     let tip_router_config_address =
         Config::find_program_address(&tip_router_program_id, &ncn_address).0;
@@ -751,7 +812,9 @@ fn build_mev_claim_transactions(
                 Err(_) => continue,
             }
         } else {
-            panic!("Unknown distribution program for tree");
+            return Err(ClaimMevError::UnknownDistributionProgram(
+                tree.distribution_program,
+            ));
         }
 
         for node in &tree.tree_nodes {
@@ -760,7 +823,11 @@ fn build_mev_claim_transactions(
             // don't need to claim for claimants that get 0 MEV
             // skip claims below min_claim_amount threshold
             if !claimants.contains_key(&node.claimant)
-                || claim_statuses.contains_key(&node.claim_status_pubkey)
+                || claim_statuses
+                    .get(&node.claim_status_pubkey)
+                    .is_some_and(|account| {
+                        is_initialized_claim_status(account, &tree.distribution_program)
+                    })
                 || node.amount == 0
                 || node.amount < min_claim_amount
             {
@@ -796,7 +863,9 @@ fn build_mev_claim_transactions(
             {
                 claim_with_payer_builder.tip_distribution_config(priority_fee_distribution_config);
             } else {
-                panic!("Unknown distribution program for tree");
+                return Err(ClaimMevError::UnknownDistributionProgram(
+                    tree.distribution_program,
+                ));
             }
             let claim_with_payer_ix = claim_with_payer_builder.instruction();
 
@@ -828,7 +897,7 @@ fn build_mev_claim_transactions(
         "cluster" => cluster,
     );
 
-    transactions
+    Ok(transactions)
 }
 
 /// heuristic to make sure we have enough funds to cover the rent costs if epoch has many validators
@@ -1151,7 +1220,8 @@ mod tests {
             ncn,
             5_000, // min_claim_amount
             "test",
-        );
+        )
+        .unwrap();
 
         // Only 10_000 and 5_000 should pass (3_000 and 1_000 are below threshold)
         assert_eq!(txs.len(), 2);
@@ -1191,7 +1261,8 @@ mod tests {
             ncn,
             0, // no minimum
             "test",
-        );
+        )
+        .unwrap();
 
         assert_eq!(txs.len(), 3);
     }
@@ -1229,7 +1300,8 @@ mod tests {
             ncn,
             0,
             "test",
-        );
+        )
+        .unwrap();
 
         assert_eq!(txs.len(), 1);
     }
@@ -1254,15 +1326,91 @@ mod tests {
         // Mark the first node as already claimed
         let first_claim_status =
             merkle_trees.generated_merkle_trees[0].tree_nodes[0].claim_status_pubkey;
+        claim_statuses.insert(first_claim_status, tip_claim_status_account(true));
+
+        let txs = build_mev_claim_transactions(
+            tip_dist_id,
+            pf_dist_id,
+            router_id,
+            &merkle_trees,
+            tdas,
+            claimants,
+            claim_statuses,
+            0,
+            payer,
+            ncn,
+            0,
+            "test",
+        )
+        .unwrap();
+
+        assert_eq!(txs.len(), 1);
+    }
+
+    fn tip_claim_status_account(is_claimed: bool) -> Account {
+        let mut data = TipDistributionClaimStatus::DISCRIMINATOR.to_vec();
+        data.extend_from_slice(
+            &borsh::to_vec(&TipDistributionClaimStatus {
+                is_claimed,
+                claimant: Pubkey::new_unique(),
+                claim_status_payer: Pubkey::new_unique(),
+                slot_claimed_at: 1,
+                amount: 10_000,
+                expires_at: 200,
+                bump: 0,
+            })
+            .unwrap(),
+        );
+        data.resize(CLAIM_STATUS_SIZE, 0);
+        Account {
+            lamports: 1_000_000,
+            data,
+            owner: jito_tip_distribution_sdk::id(),
+            executable: false,
+            rent_epoch: 0,
+        }
+    }
+
+    fn priority_fee_claim_status_account() -> Account {
+        let mut data = PriorityFeeDistributionClaimStatus::DISCRIMINATOR.to_vec();
+        data.extend_from_slice(
+            &borsh::to_vec(&PriorityFeeDistributionClaimStatus {
+                claim_status_payer: Pubkey::new_unique(),
+                expires_at: 200,
+            })
+            .unwrap(),
+        );
+        Account {
+            lamports: 1_000_000,
+            data,
+            owner: jito_priority_fee_distribution_sdk::id(),
+            executable: false,
+            rent_epoch: 0,
+        }
+    }
+
+    #[test]
+    fn test_prefunded_claim_status_is_still_claimed() {
+        let nodes = vec![make_tree_node(10_000), make_tree_node(20_000)];
+        let total = nodes.iter().map(|n| n.amount).sum();
+
+        let (
+            merkle_trees,
+            tdas,
+            claimants,
+            mut claim_statuses,
+            tip_dist_id,
+            pf_dist_id,
+            router_id,
+            ncn,
+            payer,
+        ) = setup_test_fixture(nodes, total);
+
+        let first_claim_status =
+            merkle_trees.generated_merkle_trees[0].tree_nodes[0].claim_status_pubkey;
         claim_statuses.insert(
             first_claim_status,
-            Account {
-                lamports: 1_000_000,
-                data: vec![],
-                owner: Pubkey::new_unique(),
-                executable: false,
-                rent_epoch: 0,
-            },
+            Account::new(1_000_000, 0, &system_program::id()),
         );
 
         let txs = build_mev_claim_transactions(
@@ -1278,9 +1426,68 @@ mod tests {
             ncn,
             0,
             "test",
+        )
+        .unwrap();
+
+        assert_eq!(txs.len(), 2);
+    }
+
+    #[test]
+    fn test_unknown_program_errors_when_building_transactions() {
+        let (
+            mut merkle_trees,
+            tdas,
+            claimants,
+            claim_statuses,
+            tip_dist_id,
+            pf_dist_id,
+            router_id,
+            ncn,
+            payer,
+        ) = setup_test_fixture(vec![make_tree_node(10_000)], 10_000);
+        merkle_trees.generated_merkle_trees[0].distribution_program = Pubkey::new_unique();
+
+        let result = build_mev_claim_transactions(
+            tip_dist_id,
+            pf_dist_id,
+            router_id,
+            &merkle_trees,
+            tdas,
+            claimants,
+            claim_statuses,
+            0,
+            payer,
+            ncn,
+            0,
+            "cluster",
         );
 
-        assert_eq!(txs.len(), 1);
+        assert!(matches!(
+            result,
+            Err(ClaimMevError::UnknownDistributionProgram(_))
+        ));
+    }
+
+    #[test]
+    fn test_is_unprocessed_claim_status() {
+        let tip_id = jito_tip_distribution_sdk::id();
+        let pf_id = jito_priority_fee_distribution_sdk::id();
+        let check = |account: &Account, program: &Pubkey| {
+            is_unprocessed_claim_status(account, program, &tip_id, &pf_id)
+        };
+
+        // Lamport-only accounts are treated as missing
+        let prefunded = Account::new(1_000_000, 0, &system_program::id());
+        assert!(!check(&prefunded, &tip_id).unwrap());
+        assert!(!check(&prefunded, &pf_id).unwrap());
+
+        assert!(check(&tip_claim_status_account(false), &tip_id).unwrap());
+        assert!(!check(&tip_claim_status_account(true), &tip_id).unwrap());
+        assert!(!check(&priority_fee_claim_status_account(), &pf_id).unwrap());
+
+        // Malformed records return an error instead of panicking
+        assert!(check(&Account::new(1_000_000, 4, &tip_id), &tip_id).is_err());
+        assert!(check(&Account::new(1_000_000, 4, &pf_id), &pf_id).is_err());
     }
 
     #[test]
@@ -1317,7 +1524,8 @@ mod tests {
             ncn,
             0,
             "test",
-        );
+        )
+        .unwrap();
 
         assert_eq!(txs.len(), 1);
     }
@@ -1356,7 +1564,8 @@ mod tests {
             ncn,
             100_000, // higher than all claims
             "test",
-        );
+        )
+        .unwrap();
 
         assert_eq!(txs.len(), 0);
     }
@@ -1485,7 +1694,8 @@ mod tests {
             ncn,
             0,
             "test",
-        );
+        )
+        .unwrap();
 
         assert_eq!(txs.len(), 2);
     }
@@ -1520,7 +1730,8 @@ mod tests {
             ncn,
             0,
             "test",
-        );
+        )
+        .unwrap();
 
         assert_eq!(txs.len(), 0);
     }

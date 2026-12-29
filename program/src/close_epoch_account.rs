@@ -103,6 +103,11 @@ pub fn process_close_epoch_account(
 
             match discriminator {
                 EpochState::DISCRIMINATOR => {
+                    if !closing_epoch_state {
+                        msg!("Account to close does not match the epoch state");
+                        return Err(TipRouterError::CannotCloseAccount.into());
+                    }
+
                     EpochState::load_to_close(epoch_state_account, ncn.key, epoch)?;
                     epoch_state_account.close_epoch_state();
                 }

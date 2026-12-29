@@ -11,7 +11,7 @@ use solana_client::{
     rpc_filter::{Memcmp, RpcFilterType},
 };
 use solana_metrics::{datapoint_error, datapoint_info};
-use solana_sdk::{pubkey::Pubkey, signature::Keypair};
+use solana_sdk::{account::Account, pubkey::Pubkey, signature::Keypair};
 use std::sync::Arc;
 use std::{path::PathBuf, str::FromStr};
 
@@ -24,6 +24,13 @@ use crate::{
     },
     Cli,
 };
+
+/// Anyone can send lamports to a PDA before it is created, leaving a system-owned account with no
+/// data. `try_from_slice_unchecked` panics on empty data, so this must be checked before
+/// deserializing.
+fn is_initialized_account(account: &Account, program_id: &Pubkey) -> bool {
+    account.owner == *program_id && !account.data.is_empty()
+}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn submit_recent_epochs_to_ncn(
@@ -138,6 +145,18 @@ pub async fn submit_to_ncn(
             return Ok(());
         }
     };
+
+    if !is_initialized_account(&ballot_box_account, tip_router_program_id) {
+        warn!(
+            "Ballot box {} not initialized yet for epoch {}: owner={} lamports={} data_len={}",
+            ballot_box_address,
+            tip_router_target_epoch,
+            ballot_box_account.owner,
+            ballot_box_account.lamports,
+            ballot_box_account.data.len()
+        );
+        return Ok(());
+    }
 
     let ballot_box =
         BallotBox::try_from_slice_unchecked(&ballot_box_account.data).map_err(|e| {
@@ -460,4 +479,27 @@ async fn get_priority_fee_distribution_accounts_to_upload(
         .collect::<Vec<_>>();
 
     Ok(tip_distribution_accounts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_initialized_account() {
+        let program_id = Pubkey::new_unique();
+        let system_program_id = Pubkey::default();
+
+        let prefunded = Account::new(1_000_000, 0, &system_program_id);
+        assert!(!is_initialized_account(&prefunded, &program_id));
+
+        let empty = Account::new(1_000_000, 0, &program_id);
+        assert!(!is_initialized_account(&empty, &program_id));
+
+        let wrong_owner = Account::new(1_000_000, BallotBox::SIZE, &system_program_id);
+        assert!(!is_initialized_account(&wrong_owner, &program_id));
+
+        let initialized = Account::new(1_000_000, BallotBox::SIZE, &program_id);
+        assert!(is_initialized_account(&initialized, &program_id));
+    }
 }

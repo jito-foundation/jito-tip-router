@@ -935,6 +935,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cannot_close_epoch_state_of_another_epoch() -> TestResult<()> {
+        let mut fixture = TestBuilder::new().await;
+        let mut tip_router_client = fixture.tip_router_client();
+        let mut stake_pool_client = fixture.stake_pool_client();
+        let pool_root = stake_pool_client.do_initialize_stake_pool().await?;
+
+        const OPERATOR_COUNT: usize = 1;
+        const VAULT_COUNT: usize = 1;
+
+        let test_ncn = fixture
+            .create_initial_test_ncn(OPERATOR_COUNT, VAULT_COUNT, None)
+            .await?;
+        fixture.snapshot_test_ncn(&test_ncn).await?;
+        fixture.vote_test_ncn(&test_ncn).await?;
+        fixture
+            .reward_test_ncn(&test_ncn, 10_000, &pool_root)
+            .await?;
+
+        let program_id = jito_tip_router_program::id();
+        let ncn = test_ncn.ncn_root.ncn_pubkey;
+        let operator = test_ncn.operators[0].operator_pubkey;
+        let epoch_to_close = fixture.clock().await.epoch;
+
+        // Warp to epoch to close
+        {
+            let config: jito_tip_router_core::config::Config =
+                fixture.tip_router_client().get_ncn_config(ncn).await?;
+            let epochs_after_consensus_before_close = config.epochs_after_consensus_before_close();
+
+            fixture
+                .warp_epoch_incremental(epochs_after_consensus_before_close + 1)
+                .await?;
+        }
+
+        // Close everything but the epoch state, otherwise the instruction would be rejected
+        // because of the remaining open accounts rather than the mismatched epoch state
+        {
+            for group in NcnFeeGroup::all_groups() {
+                let (ncn_reward_router, _, _) = NcnRewardRouter::find_program_address(
+                    &program_id,
+                    group,
+                    &operator,
+                    &ncn,
+                    epoch_to_close,
+                );
+                let (ncn_reward_receiver, _, _) = NcnRewardReceiver::find_program_address(
+                    &program_id,
+                    group,
+                    &operator,
+                    &ncn,
+                    epoch_to_close,
+                );
+
+                tip_router_client
+                    .do_close_epoch_account(
+                        ncn,
+                        epoch_to_close,
+                        ncn_reward_router,
+                        Some(ncn_reward_receiver),
+                    )
+                    .await?;
+            }
+
+            let (base_reward_router, _, _) =
+                BaseRewardRouter::find_program_address(&program_id, &ncn, epoch_to_close);
+            let (base_reward_receiver, _, _) =
+                BaseRewardReceiver::find_program_address(&program_id, &ncn, epoch_to_close);
+
+            tip_router_client
+                .do_close_epoch_account(
+                    ncn,
+                    epoch_to_close,
+                    base_reward_router,
+                    Some(base_reward_receiver),
+                )
+                .await?;
+
+            let accounts_without_receiver = [
+                BallotBox::find_program_address(&program_id, &ncn, epoch_to_close).0,
+                OperatorSnapshot::find_program_address(
+                    &program_id,
+                    &operator,
+                    &ncn,
+                    epoch_to_close,
+                )
+                .0,
+                EpochSnapshot::find_program_address(&program_id, &ncn, epoch_to_close).0,
+                WeightTable::find_program_address(&program_id, &ncn, epoch_to_close).0,
+            ];
+
+            for account in accounts_without_receiver {
+                tip_router_client
+                    .do_close_epoch_account(ncn, epoch_to_close, account, None)
+                    .await?;
+            }
+        }
+
+        // Create a live epoch state for the current epoch
+        let current_epoch = fixture.clock().await.epoch;
+        assert_ne!(current_epoch, epoch_to_close);
+        tip_router_client
+            .do_full_initialize_epoch_state(ncn, current_epoch)
+            .await?;
+
+        let (epoch_state, _, _) =
+            EpochState::find_program_address(&program_id, &ncn, epoch_to_close);
+        let (other_epoch_state, _, _) =
+            EpochState::find_program_address(&program_id, &ncn, current_epoch);
+
+        // Try to close the live epoch state through the closable epoch
+        {
+            let account_before = fixture.get_account(&other_epoch_state).await?;
+            assert!(account_before.is_some());
+
+            let result = tip_router_client
+                .do_close_epoch_account(ncn, epoch_to_close, other_epoch_state, None)
+                .await;
+
+            assert_tip_router_error(result, TipRouterError::CannotCloseAccount);
+
+            let account_after = fixture.get_account(&other_epoch_state).await?;
+            assert_eq!(account_before, account_after);
+        }
+
+        // The matching epoch state can still be closed
+        {
+            tip_router_client
+                .do_close_epoch_account(ncn, epoch_to_close, epoch_state, None)
+                .await?;
+
+            let result = fixture.get_account(&epoch_state).await?;
+            assert!(result.is_none());
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cannot_close_without_receiver() -> TestResult<()> {
         let mut fixture = TestBuilder::new().await;
         let mut tip_router_client = fixture.tip_router_client();

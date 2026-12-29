@@ -1,5 +1,5 @@
 ##### Builder image
-FROM rust:1.96.1-slim-bullseye as builder
+FROM rust:1.96.1-slim-bookworm AS builder
 
 RUN apt-get update && apt-get install -y \
     libudev-dev \
@@ -20,11 +20,11 @@ RUN cargo build --release --bin jito-tip-router-cli
 RUN cargo install --path ./cli --bin jito-tip-router-cli --locked
 
 ##### Final image
-FROM debian:bullseye-slim as jito-tip-router-ncn-keeper
+FROM debian:bookworm-slim AS jito-tip-router-ncn-keeper
 
 RUN apt-get update && apt-get install -y \
     ca-certificates \
-    libssl1.1 \
+    libssl3 \
     procps \
     && rm -rf /var/lib/apt/lists/*
 
